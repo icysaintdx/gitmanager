@@ -1,6 +1,7 @@
 """本地 Git 仓库扫描器 - 并发优化版"""
 
 import os
+import platform
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,6 +10,9 @@ from typing import Callable, Optional
 
 from ..models.schemas import RepoInfo, ScanProgress, TaskStatus, now_iso
 from ..utils.disk import dir_size, get_all_drives
+
+# Windows 平台下隐藏子进程窗口
+_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
 
 
 # 跳过的目录列表（提高扫描速度）
@@ -359,6 +363,7 @@ class LocalRepoScanner:
                 timeout=10,
                 encoding='utf-8',
                 errors='replace',
+                creationflags=_CREATION_FLAGS,
             )
             return result.stdout.strip()
         except Exception:

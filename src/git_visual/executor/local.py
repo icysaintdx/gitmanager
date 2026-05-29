@@ -1,12 +1,16 @@
 """本地 Git 命令执行器"""
 
 import os
+import platform
 import shutil
 import subprocess
 from typing import Optional
 
 from ..models.schemas import CommitInfo, BranchInfo, SizeBreakdown
 from ..utils.disk import dir_size
+
+# Windows 平台下隐藏子进程窗口
+_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
 
 
 class LocalGitExecutor:
@@ -39,6 +43,7 @@ class LocalGitExecutor:
                 timeout=self._timeout,
                 encoding='utf-8',
                 errors='replace',
+                creationflags=_CREATION_FLAGS,
             )
             line = f"[{label}] {'成功' if result.returncode == 0 else result.stderr.strip()}"
             output.append(line)
@@ -66,6 +71,7 @@ class LocalGitExecutor:
                 timeout=120,
                 encoding='utf-8',
                 errors='replace',
+            creationflags=_CREATION_FLAGS,
             )
             out = result.stdout.strip() or "成功"
             output.append(f"[{label}] {out}")
@@ -132,6 +138,7 @@ class LocalGitExecutor:
             timeout=30,
             encoding='utf-8',
             errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         commits = []
@@ -169,6 +176,7 @@ class LocalGitExecutor:
             timeout=30,
             encoding='utf-8',
             errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         # 获取当前分支
@@ -213,6 +221,7 @@ class LocalGitExecutor:
         info_result = subprocess.run(
             info_cmd, capture_output=True, text=True,
             timeout=30, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
         if info_result.returncode != 0:
             return None
@@ -229,6 +238,7 @@ class LocalGitExecutor:
         files_result = subprocess.run(
             files_cmd, capture_output=True, text=True,
             timeout=30, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         files_changed = []
@@ -247,6 +257,7 @@ class LocalGitExecutor:
         git_dir_result = subprocess.run(
             git_dir_cmd, capture_output=True, text=True,
             timeout=10, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
         git_dir = git_dir_result.stdout.strip() if git_dir_result.returncode == 0 else ".git"
 
@@ -258,6 +269,7 @@ class LocalGitExecutor:
         stat_result = subprocess.run(
             stat_cmd, capture_output=True, text=True,
             timeout=30, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         return {
@@ -291,6 +303,7 @@ class LocalGitExecutor:
         status_result = subprocess.run(
             status_cmd, capture_output=True, text=True,
             timeout=10, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
         if status_result.stdout.strip():
             return {"error": "有未提交的更改，请先提交或暂存"}
@@ -302,6 +315,7 @@ class LocalGitExecutor:
         parent_result = subprocess.run(
             parent_cmd, capture_output=True, text=True,
             timeout=10, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
         if parent_result.returncode != 0:
             return {"error": "无法获取父提交"}
@@ -316,6 +330,7 @@ class LocalGitExecutor:
         rebase_result = subprocess.run(
             rebase_cmd, capture_output=True, text=True,
             timeout=60, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         if rebase_result.returncode != 0:
@@ -324,6 +339,7 @@ class LocalGitExecutor:
                 ["git", "-C", repo_path, "rebase", "--abort"],
                 capture_output=True, text=True,
                 timeout=10, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
             )
             return {"error": f"删除失败: {rebase_result.stderr.strip()}"}
 
@@ -348,6 +364,7 @@ class LocalGitExecutor:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
             timeout=60, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         if result.returncode != 0:
@@ -356,6 +373,7 @@ class LocalGitExecutor:
                 ["git", "-C", repo_path, "revert", "--abort"],
                 capture_output=True, text=True,
                 timeout=10, encoding='utf-8', errors='replace',
+            creationflags=_CREATION_FLAGS,
             )
             return {"error": f"撤销失败: {result.stderr.strip()}"}
 
@@ -443,6 +461,7 @@ class LocalGitExecutor:
             timeout=60,
             encoding='utf-8',
             errors='replace',
+            creationflags=_CREATION_FLAGS,
         )
 
         # 按日期统计
@@ -486,6 +505,7 @@ class LocalGitExecutor:
                 timeout=10,
                 encoding='utf-8',
                 errors='replace',
+            creationflags=_CREATION_FLAGS,
             )
             return result.stdout.strip()
         except Exception:
