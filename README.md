@@ -107,11 +107,11 @@ build.bat
 
 *展示仓库总数、磁盘占用、提交统计等关键指标*
 
-### 仓库列表
+### 扫描进度
 
-![仓库列表](screenshots/repo-list.png)
+![扫描进度](screenshots/scan-progress.png)
 
-*分组展示项目仓库和用户目录仓库，支持搜索和筛选*
+*实时显示扫描进度，已发现仓库数和当前路径*
 
 ### 仓库详情
 
@@ -119,11 +119,17 @@ build.bat
 
 *深入查看单个仓库的详细信息，包括分支、提交历史、大小分析*
 
-### 大小分析
+### 提交历史
 
-![大小分析](screenshots/size-analysis.png)
+![提交历史](screenshots/commit-history.png)
 
-*可视化展示 .git 目录的资源占用分布*
+*查看完整提交历史，支持分页浏览*
+
+### 提交详情
+
+![提交详情](screenshots/commit-detail.png)
+
+*查看单个提交的详细信息，包括修改文件和统计*
 
 ### SSH 远程管理
 
