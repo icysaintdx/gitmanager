@@ -1,0 +1,2 @@
+[console_scripts]
+git-visual = git_visual.main:main
