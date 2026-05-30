@@ -260,18 +260,23 @@ class LocalRepoScanner:
             # 获取 Git 信息（并发执行多个命令）
             git_info = self._get_git_info_parallel(repo_path)
 
+            cc = git_info.get('commit_count', 0)
+            bc = git_info.get('branch_count', 0)
+            is_empty = (cc == 0 and bc == 0)
+
             return RepoInfo(
                 path=repo_path,
                 path_hash=path_hash,
                 name=name,
-                commit_count=git_info.get('commit_count', 0),
-                branch_count=git_info.get('branch_count', 0),
+                commit_count=cc,
+                branch_count=bc,
                 total_size_bytes=total_size,
                 current_branch=git_info.get('current_branch', 'HEAD'),
                 last_commit_date=git_info.get('last_date'),
                 last_commit_message=git_info.get('last_message'),
                 last_commit_author=git_info.get('last_author'),
                 remote_url=git_info.get('remote_url'),
+                is_empty=is_empty,
             )
         except Exception:
             return None

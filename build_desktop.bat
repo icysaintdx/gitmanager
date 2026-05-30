@@ -67,6 +67,8 @@ python -m PyInstaller --onefile --windowed --name "Git仓库管理器" launcher_
     --hidden-import fastapi ^
     --hidden-import pydantic ^
     --hidden-import paramiko ^
+    --hidden-import python_socks ^
+    --hidden-import python_socks.sync ^
     --hidden-import dotenv ^
     --exclude PyQt5 --exclude PyQt6 --exclude PySide2 --exclude PySide6 ^
     --exclude tkinter --exclude matplotlib --exclude PIL ^

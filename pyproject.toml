@@ -17,6 +17,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "pydantic>=2.0.0",
     "paramiko>=3.4.0",
+    "python-socks>=2.4.0",
     "python-dotenv>=1.0.0",
 ]
 

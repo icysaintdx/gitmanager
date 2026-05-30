@@ -44,3 +44,6 @@ desktop.ini
 # Temp files
 *.tmp
 *.bak
+
+# PyInstaller
+*.spec

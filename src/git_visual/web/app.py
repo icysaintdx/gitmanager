@@ -25,6 +25,7 @@ from ..executor.remote import RemoteGitExecutor
 from ..ssh.connection import SSHConnectionManager
 from ..ssh.adaptive import get_system_info
 from ..utils.disk import get_drive_info, format_bytes
+from ..storage.index import RepoIndex
 
 
 # --- 全局状态 ---
@@ -50,9 +51,12 @@ class RuntimeState:
         with self._lock:
             return self.repos.get(path_hash)
 
-    def list_repos(self, sort_by: str = "size", page: int = 1, page_size: int = 50) -> tuple[list[RepoInfo], int]:
+    def list_repos(self, sort_by: str = "size", page: int = 1, page_size: int = 50, hide_empty: bool = True) -> tuple[list[RepoInfo], int]:
         with self._lock:
             repos = list(self.repos.values())
+
+        if hide_empty:
+            repos = [r for r in repos if not getattr(r, "is_empty", False)]
 
         if sort_by == "size":
             repos.sort(key=lambda r: r.total_size_bytes, reverse=True)
@@ -97,6 +101,34 @@ _SCAN_THREAD: Optional[threading.Thread] = None
 BACKUP_DIR = Path.home() / ".git-visual-manager"
 BACKUP_FILE = BACKUP_DIR / "repos_backup.json"
 SSH_SERVERS_FILE = BACKUP_DIR / "ssh_servers.json"
+CONFIG_FILE = BACKUP_DIR / "config.json"
+INDEX_DB_FILE = BACKUP_DIR / "index.db"
+
+
+def _load_config() -> dict:
+    """加载配置（索引模式等），失败返回默认值"""
+    try:
+        if CONFIG_FILE.exists():
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception:
+        pass
+    return {"index_mode": "standard"}
+
+
+def _save_config(cfg: dict) -> None:
+    """保存配置"""
+    try:
+        BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+# SQLite 索引（标准 / 可选 FTS5，默认标准）
+_CONFIG = _load_config()
+INDEX = RepoIndex(INDEX_DB_FILE, mode=_CONFIG.get("index_mode", "standard"))
 
 
 def create_app() -> FastAPI:
@@ -116,7 +148,11 @@ def create_app() -> FastAPI:
 
     @app.on_event("startup")
     async def startup_event():
-        """启动时自动加载备份"""
+        """启动时初始化索引并自动加载备份"""
+        try:
+            INDEX.init_db()
+        except Exception as e:
+            print(f"索引初始化失败: {e}")
         _load_backup_on_startup()
 
     # --- 前端页面 ---
@@ -163,6 +199,11 @@ def create_app() -> FastAPI:
                     STATE.repos = new_repos
                 # 自动备份
                 _auto_backup()
+                # 写入 SQLite 索引（失败不阻断扫描）
+                try:
+                    INDEX.replace_all(repos)
+                except Exception as e:
+                    print(f"索引写入失败: {e}")
             except Exception as e:
                 STATE.update_scan(ScanProgress(
                     status=TaskStatus.ERROR,
@@ -195,6 +236,12 @@ def create_app() -> FastAPI:
                 for repo in repos:
                     STATE.add_repo(repo)
                 _auto_backup()
+                # 增量更新索引（逐个 upsert，失败不阻断）
+                try:
+                    for repo in repos:
+                        INDEX.upsert(repo)
+                except Exception as e:
+                    print(f"索引更新失败: {e}")
             except Exception as e:
                 STATE.update_scan(ScanProgress(
                     status=TaskStatus.ERROR,
@@ -221,14 +268,55 @@ def create_app() -> FastAPI:
         page: int = Query(1, ge=1),
         page_size: int = Query(50, ge=1, le=200),
         sort_by: str = Query("size", regex="^(size|commits|name|date)$"),
+        hide_empty: bool = Query(True),
+        q: str = Query(""),
     ) -> dict:
-        repos, total = STATE.list_repos(sort_by=sort_by, page=page, page_size=page_size)
+        # 优先走 SQLite 索引（服务端搜索/筛选/排序/分页）
+        try:
+            if not INDEX.is_empty_db():
+                offset = (page - 1) * page_size
+                rows, total = INDEX.query(
+                    sort_by=sort_by, hide_empty=hide_empty, q=q.strip(),
+                    limit=page_size, offset=offset,
+                )
+                return {"repos": rows, "total": total, "page": page, "page_size": page_size}
+        except Exception as e:
+            print(f"索引查询失败，回退内存: {e}")
+
+        # 回退到内存查询
+        repos, total = STATE.list_repos(sort_by=sort_by, page=page, page_size=page_size, hide_empty=hide_empty)
+        result = [r.to_dict() for r in repos]
+        if q.strip():
+            ql = q.strip().lower()
+            result = [r for r in result if ql in (r.get("name") or "").lower() or ql in (r.get("path") or "").lower()]
+            total = len(result)
         return {
-            "repos": [r.to_dict() for r in repos],
+            "repos": result,
             "total": total,
             "page": page,
             "page_size": page_size,
         }
+
+    @app.get("/api/config")
+    async def get_config() -> dict:
+        """读取配置（索引模式等）"""
+        cfg = _load_config()
+        return {"index_mode": cfg.get("index_mode", "standard")}
+
+    @app.post("/api/config")
+    async def set_config(payload: dict) -> dict:
+        """更新配置；切换索引模式时重建 FTS"""
+        cfg = _load_config()
+        mode = payload.get("index_mode")
+        if mode in ("standard", "fts5"):
+            if mode != cfg.get("index_mode"):
+                try:
+                    INDEX.set_mode(mode)
+                except Exception as e:
+                    raise HTTPException(500, f"切换索引模式失败: {e}")
+            cfg["index_mode"] = mode
+            _save_config(cfg)
+        return {"message": "已更新", "index_mode": cfg.get("index_mode", "standard")}
 
     @app.get("/api/repos/{path_hash}")
     async def get_repo(path_hash: str) -> dict:
@@ -428,6 +516,10 @@ def create_app() -> FastAPI:
                 task.status = TaskStatus.SUCCESS
                 with STATE._lock:
                     STATE.repos.pop(path_hash, None)
+                try:
+                    INDEX.delete(path_hash)
+                except Exception:
+                    pass
             except Exception as e:
                 task.status = TaskStatus.ERROR
                 task.error = str(e)
@@ -512,21 +604,14 @@ def create_app() -> FastAPI:
         with STATE._lock:
             STATE.repos.clear()
             for repo_data in backup.repos:
-                repo = RepoInfo(
-                    path=repo_data['path'],
-                    path_hash=repo_data['path_hash'],
-                    name=repo_data['name'],
-                    commit_count=repo_data.get('commit_count', 0),
-                    branch_count=repo_data.get('branch_count', 0),
-                    total_size_bytes=repo_data.get('total_size_bytes', 0),
-                    current_branch=repo_data.get('current_branch', 'HEAD'),
-                    last_commit_date=repo_data.get('last_commit_date'),
-                    last_commit_message=repo_data.get('last_commit_message'),
-                    last_commit_author=repo_data.get('last_commit_author'),
-                    remote_url=repo_data.get('remote_url'),
-                    repo_type=repo_data.get('repo_type', 'project'),
-                )
+                repo = _repo_from_dict(repo_data)
                 STATE.repos[repo.path_hash] = repo
+
+        # 同步索引
+        try:
+            INDEX.replace_all(list(STATE.repos.values()))
+        except Exception as e:
+            print(f"索引同步失败: {e}")
 
         # 如果需要刷新，重新扫描
         if refresh:
@@ -567,21 +652,14 @@ def create_app() -> FastAPI:
         with STATE._lock:
             STATE.repos.clear()
             for repo_data in backup.repos:
-                repo = RepoInfo(
-                    path=repo_data['path'],
-                    path_hash=repo_data['path_hash'],
-                    name=repo_data['name'],
-                    commit_count=repo_data.get('commit_count', 0),
-                    branch_count=repo_data.get('branch_count', 0),
-                    total_size_bytes=repo_data.get('total_size_bytes', 0),
-                    current_branch=repo_data.get('current_branch', 'HEAD'),
-                    last_commit_date=repo_data.get('last_commit_date'),
-                    last_commit_message=repo_data.get('last_commit_message'),
-                    last_commit_author=repo_data.get('last_commit_author'),
-                    remote_url=repo_data.get('remote_url'),
-                    repo_type=repo_data.get('repo_type', 'project'),
-                )
+                repo = _repo_from_dict(repo_data)
                 STATE.repos[repo.path_hash] = repo
+
+        # 同步索引
+        try:
+            INDEX.replace_all(list(STATE.repos.values()))
+        except Exception as e:
+            print(f"索引同步失败: {e}")
 
         return {"message": "备份已导入", "count": len(backup.repos)}
 
@@ -831,6 +909,16 @@ def create_app() -> FastAPI:
             "password": config.password or "",
             "private_key_path": config.private_key_path or "",
             "private_key_passphrase": config.private_key_passphrase or "",
+            "proxy_type": config.proxy_type or "",
+            "proxy_host": config.proxy_host or "",
+            "proxy_port": config.proxy_port or "",
+            "proxy_username": config.proxy_username or "",
+            "proxy_password": config.proxy_password or "",
+            "jump_host": config.jump_host or "",
+            "jump_port": config.jump_port or 22,
+            "jump_username": config.jump_username or "",
+            "jump_password": config.jump_password or "",
+            "jump_private_key_path": config.jump_private_key_path or "",
         }
         servers = [s for s in servers if f"{s['host']}:{s['port']}:{s['username']}" != key]
         servers.append(entry)
@@ -901,8 +989,41 @@ def _auto_backup() -> None:
         pass
 
 
+def _repo_from_dict(repo_data: dict) -> RepoInfo:
+    """从字典构造 RepoInfo"""
+    return RepoInfo(
+        path=repo_data['path'],
+        path_hash=repo_data['path_hash'],
+        name=repo_data['name'],
+        commit_count=repo_data.get('commit_count', 0),
+        branch_count=repo_data.get('branch_count', 0),
+        total_size_bytes=repo_data.get('total_size_bytes', 0),
+        current_branch=repo_data.get('current_branch', 'HEAD'),
+        last_commit_date=repo_data.get('last_commit_date'),
+        last_commit_message=repo_data.get('last_commit_message'),
+        last_commit_author=repo_data.get('last_commit_author'),
+        remote_url=repo_data.get('remote_url'),
+        repo_type=repo_data.get('repo_type', 'project'),
+        is_empty=repo_data.get('is_empty', False),
+    )
+
+
 def _load_backup_on_startup() -> None:
-    """启动时自动加载备份"""
+    """启动时加载仓库：优先 SQLite 索引，DB 为空时回退 JSON 并迁移入库"""
+    # 1) 优先从索引加载
+    try:
+        if not INDEX.is_empty_db():
+            rows = INDEX.load_all()
+            with STATE._lock:
+                for repo_data in rows:
+                    repo = _repo_from_dict(repo_data)
+                    STATE.repos[repo.path_hash] = repo
+            print(f"已从索引加载 {len(rows)} 个仓库")
+            return
+    except Exception as e:
+        print(f"索引加载失败，回退备份: {e}")
+
+    # 2) 回退到 JSON 备份
     try:
         if not BACKUP_FILE.exists():
             return
@@ -914,23 +1035,17 @@ def _load_backup_on_startup() -> None:
 
         with STATE._lock:
             for repo_data in backup.repos:
-                repo = RepoInfo(
-                    path=repo_data['path'],
-                    path_hash=repo_data['path_hash'],
-                    name=repo_data['name'],
-                    commit_count=repo_data.get('commit_count', 0),
-                    branch_count=repo_data.get('branch_count', 0),
-                    total_size_bytes=repo_data.get('total_size_bytes', 0),
-                    current_branch=repo_data.get('current_branch', 'HEAD'),
-                    last_commit_date=repo_data.get('last_commit_date'),
-                    last_commit_message=repo_data.get('last_commit_message'),
-                    last_commit_author=repo_data.get('last_commit_author'),
-                    remote_url=repo_data.get('remote_url'),
-                    repo_type=repo_data.get('repo_type', 'project'),
-                )
+                repo = _repo_from_dict(repo_data)
                 STATE.repos[repo.path_hash] = repo
 
         print(f"已自动加载 {len(backup.repos)} 个仓库（备份日期: {backup.created_at}）")
+
+        # 一次性迁移到索引
+        try:
+            INDEX.import_json(backup.repos)
+            print("已将备份迁移至索引数据库")
+        except Exception as e:
+            print(f"备份迁移索引失败: {e}")
     except Exception as e:
         print(f"加载备份失败: {e}")
 
@@ -972,6 +1087,8 @@ _HTML_PAGE = """<!DOCTYPE html>
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Git Visual Manager</title>
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3/dist/purify.min.js"></script>
     <style>
         :root {
             --bg-primary: #0f172a;
@@ -1129,6 +1246,29 @@ _HTML_PAGE = """<!DOCTYPE html>
         .tab.active { background: var(--bg-secondary); color: var(--text-primary); }
         .tab:hover { color: var(--text-primary); }
 
+        .subtabs { display: flex; gap: 5px; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+        .subtab { padding: 6px 14px; background: transparent; border: none; color: var(--text-secondary); cursor: pointer; border-radius: 6px 6px 0 0; font-size: 13px; }
+        .subtab.active { background: var(--bg-secondary); color: var(--text-primary); }
+        .subtab:hover { color: var(--text-primary); }
+
+        .markdown-body { font-size: 13px; line-height: 1.6; color: var(--text-primary); word-wrap: break-word; overflow-wrap: anywhere; }
+        .markdown-body h1, .markdown-body h2, .markdown-body h3, .markdown-body h4 { margin: 16px 0 8px; font-weight: 600; line-height: 1.3; }
+        .markdown-body h1 { font-size: 20px; border-bottom: 1px solid var(--border); padding-bottom: 6px; }
+        .markdown-body h2 { font-size: 17px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+        .markdown-body h3 { font-size: 15px; }
+        .markdown-body p { margin: 8px 0; }
+        .markdown-body ul, .markdown-body ol { margin: 8px 0; padding-left: 24px; }
+        .markdown-body li { margin: 4px 0; }
+        .markdown-body code { background: var(--bg-secondary); padding: 2px 5px; border-radius: 4px; font-family: 'Consolas', monospace; font-size: 12px; }
+        .markdown-body pre { background: var(--bg-secondary); padding: 12px; border-radius: 6px; overflow-x: auto; margin: 10px 0; }
+        .markdown-body pre code { background: transparent; padding: 0; }
+        .markdown-body a { color: var(--accent, #3b82f6); text-decoration: none; }
+        .markdown-body a:hover { text-decoration: underline; }
+        .markdown-body blockquote { border-left: 3px solid var(--border); margin: 8px 0; padding: 4px 12px; color: var(--text-secondary); }
+        .markdown-body table { border-collapse: collapse; margin: 10px 0; }
+        .markdown-body th, .markdown-body td { border: 1px solid var(--border); padding: 6px 10px; font-size: 12px; }
+        .markdown-body img { max-width: 100%; height: auto; }
+
         .data-table { width: 100%; border-collapse: collapse; }
         .data-table th, .data-table td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); font-size: 12px; }
         .data-table th { background: var(--bg-secondary); font-weight: 600; color: var(--text-secondary); position: sticky; top: 0; }
@@ -1236,6 +1376,7 @@ _HTML_PAGE = """<!DOCTYPE html>
             <button class="btn btn-outline btn-sm" onclick="loadBackup()">加载备份</button>
             <button class="btn btn-outline btn-sm" onclick="saveBackup()">保存备份</button>
             <button class="btn btn-outline btn-sm" onclick="switchSidebarTab('server')">SSH 管理</button>
+            <button class="btn btn-outline btn-sm" onclick="showSettingsModal()" title="设置">&#9881;</button>
             <button class="btn btn-primary btn-sm" onclick="startScan()">开始扫描</button>
         </div>
     </header>
@@ -1293,6 +1434,9 @@ _HTML_PAGE = """<!DOCTYPE html>
                         <option value="name">按名称</option>
                         <option value="date">按日期</option>
                     </select>
+                    <label style="display:flex; align-items:center; gap:6px; margin-top:8px; font-size:11px; color:var(--text-secondary); cursor:pointer;">
+                        <input type="checkbox" id="showEmpty" onchange="loadRepos()" style="cursor:pointer;"> 显示空仓库
+                    </label>
                 </div>
                 <div class="repo-list" id="repoList"></div>
             </div>
@@ -1355,6 +1499,55 @@ _HTML_PAGE = """<!DOCTYPE html>
                 <label>私钥路径 (可选)</label>
                 <input type="text" id="sshKeyPath" placeholder="~/.ssh/id_rsa">
             </div>
+            <div class="form-group">
+                <label>代理类型 (可选)</label>
+                <select id="sshProxyType" onchange="toggleSSHProxyFields()" style="width:100%; padding:8px; background:var(--bg-primary); border:1px solid var(--border); border-radius:4px; color:var(--text-primary);">
+                    <option value="">无</option>
+                    <option value="http">HTTP 代理</option>
+                    <option value="socks5">SOCKS5 代理</option>
+                    <option value="jump">跳板机 (ProxyJump)</option>
+                </select>
+            </div>
+            <div id="sshProxyFields" style="display:none;">
+                <div class="form-group">
+                    <label>代理地址</label>
+                    <input type="text" id="sshProxyHost" placeholder="127.0.0.1">
+                </div>
+                <div class="form-group">
+                    <label>代理端口</label>
+                    <input type="number" id="sshProxyPort" placeholder="1080">
+                </div>
+                <div class="form-group">
+                    <label>代理用户名 (可选)</label>
+                    <input type="text" id="sshProxyUsername">
+                </div>
+                <div class="form-group">
+                    <label>代理密码 (可选)</label>
+                    <input type="password" id="sshProxyPassword">
+                </div>
+            </div>
+            <div id="sshJumpFields" style="display:none;">
+                <div class="form-group">
+                    <label>跳板机地址</label>
+                    <input type="text" id="sshJumpHost" placeholder="jump.example.com">
+                </div>
+                <div class="form-group">
+                    <label>跳板机端口</label>
+                    <input type="number" id="sshJumpPort" value="22">
+                </div>
+                <div class="form-group">
+                    <label>跳板机用户名</label>
+                    <input type="text" id="sshJumpUsername" placeholder="root">
+                </div>
+                <div class="form-group">
+                    <label>跳板机密码 (可选)</label>
+                    <input type="password" id="sshJumpPassword">
+                </div>
+                <div class="form-group">
+                    <label>跳板机私钥路径 (可选)</label>
+                    <input type="text" id="sshJumpKeyPath" placeholder="~/.ssh/id_rsa">
+                </div>
+            </div>
             <div class="form-actions">
                 <button class="btn btn-outline" onclick="hideSSHModal()">取消</button>
                 <button class="btn btn-outline" onclick="saveSSHServer()">保存</button>
@@ -1363,8 +1556,29 @@ _HTML_PAGE = """<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- Settings Modal -->
+    <div class="modal-overlay" id="settingsModal" style="display: none;">
+        <div class="modal">
+            <h3>设置</h3>
+            <div class="form-group">
+                <label>索引模式</label>
+                <select id="indexModeSelect" style="width:100%; padding:8px; background:var(--bg-primary); border:1px solid var(--border); border-radius:4px; color:var(--text-primary);">
+                    <option value="standard">标准索引（默认，LIKE 模糊搜索）</option>
+                    <option value="fts5">全文搜索（FTS5，分词更快）</option>
+                </select>
+                <div style="font-size:11px; color:var(--text-secondary); margin-top:6px;">
+                    标准索引适合大多数场景；全文搜索在仓库数量很多时检索更快。切换后会重建索引。
+                </div>
+            </div>
+            <div class="form-actions">
+                <button class="btn btn-outline" onclick="hideSettingsModal()">取消</button>
+                <button class="btn btn-primary" onclick="saveSettings()">保存</button>
+            </div>
+        </div>
+    </div>
+
     <script>
-        const state = { repos: [], filteredRepos: [], selectedRepo: null, charts: {}, tabData: {}, sshServers: [], sshConnected: {}, sshScanResults: {}, terminalLogSince: {} };
+        const state = { repos: [], filteredRepos: [], selectedRepo: null, charts: {}, tabData: {}, sshServers: [], sshConnected: {}, sshScanResults: {}, terminalLogSince: {}, searchQuery: '', _searchTimer: null };
 
         async function api(method, path, body = null) {
             const opts = { method, headers: { 'Content-Type': 'application/json' } };
@@ -1526,7 +1740,10 @@ _HTML_PAGE = """<!DOCTYPE html>
 
         async function loadRepos() {
             try {
-                const data = await api('GET', `/api/repos?sort_by=${document.getElementById('sortSelect').value}&page_size=200`);
+                const showEmpty = document.getElementById('showEmpty');
+                const hideEmpty = showEmpty ? !showEmpty.checked : true;
+                const q = encodeURIComponent(state.searchQuery || '');
+                const data = await api('GET', `/api/repos?sort_by=${document.getElementById('sortSelect').value}&page_size=200&hide_empty=${hideEmpty}&q=${q}`);
                 state.repos = data.repos;
                 state.filteredRepos = data.repos;
                 renderRepoList();
@@ -1564,9 +1781,10 @@ _HTML_PAGE = """<!DOCTYPE html>
         }
 
         function filterRepos(q) {
-            q = q.toLowerCase();
-            state.filteredRepos = state.repos.filter(r => r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q));
-            renderRepoList();
+            // 服务端搜索（防抖），突破 200 条客户端限制
+            state.searchQuery = q;
+            clearTimeout(state._searchTimer);
+            state._searchTimer = setTimeout(() => loadRepos(), 300);
         }
 
         function sortRepos(by) {
@@ -1878,11 +2096,30 @@ _HTML_PAGE = """<!DOCTYPE html>
             content.innerHTML = '<div class="loading"><div class="spinner"></div><span>分析项目中...</span></div>';
             try {
                 const details = await api('GET', `/api/repos/${pathHash}/details`);
-                const langEntries = Object.entries(details.languages).sort((a,b) => b[1] - a[1]);
-                const totalFiles = langEntries.reduce((s, [,v]) => s + v, 0);
-                const langColors = ['#3b82f6','#ef4444','#22c55e','#f59e0b','#8b5cf6','#ec4899','#14b8a6','#f97316','#06b6d4','#84cc16'];
-
+                state.tabData.projectDetails = details;
                 content.innerHTML = `
+                    <div class="subtabs">
+                        <button class="subtab active" data-subtab="stats" onclick="switchProjectSubtab('stats', this)">统计</button>
+                        <button class="subtab" data-subtab="tree" onclick="switchProjectSubtab('tree', this)">目录树</button>
+                        <button class="subtab" data-subtab="readme" onclick="switchProjectSubtab('readme', this)">README</button>
+                    </div>
+                    <div id="projectSubtabContent"></div>`;
+                switchProjectSubtab('stats', content.querySelector('.subtab'));
+            } catch (e) { content.innerHTML = `<div class="loading">错误: ${e.message}</div>`; }
+        }
+
+        function switchProjectSubtab(name, btn) {
+            document.querySelectorAll('.subtab').forEach(b => b.classList.remove('active'));
+            if (btn) btn.classList.add('active');
+            const container = document.getElementById('projectSubtabContent');
+            const details = state.tabData.projectDetails;
+            if (!details || !container) return;
+
+            if (name === 'stats') {
+                const langEntries = Object.entries(details.languages || {}).sort((a,b) => b[1] - a[1]);
+                const totalFiles = langEntries.reduce((s, [,v]) => s + v, 0) || 1;
+                const langColors = ['#3b82f6','#ef4444','#22c55e','#f59e0b','#8b5cf6','#ec4899','#14b8a6','#f97316','#06b6d4','#84cc16'];
+                container.innerHTML = `
                     <div class="project-info">
                         <div class="info-card">
                             <h4>统计</h4>
@@ -1901,16 +2138,20 @@ _HTML_PAGE = """<!DOCTYPE html>
                                 `<div class="language-legend-item"><div class="language-dot" style="background: ${langColors[i]}"></div>${lang}: ${count}</div>`
                             ).join('')}</div>
                         </div>
-                        <div class="info-card" style="grid-column: span 2;">
-                            <h4>目录树</h4>
-                            <div class="file-tree">${details.file_tree || '无'}</div>
-                        </div>
-                        <div class="info-card" style="grid-column: span 2;">
-                            <h4>README</h4>
-                            <div class="readme-content">${details.readme_content || '无 README 文件'}</div>
-                        </div>
                     </div>`;
-            } catch (e) { content.innerHTML = `<div class="loading">错误: ${e.message}</div>`; }
+            } else if (name === 'tree') {
+                container.innerHTML = `<div class="info-card"><div class="file-tree">${details.file_tree || '无'}</div></div>`;
+            } else if (name === 'readme') {
+                let html = '<p style="color:var(--text-secondary);">无 README 文件</p>';
+                if (details.readme_content) {
+                    try {
+                        html = DOMPurify.sanitize(marked.parse(details.readme_content));
+                    } catch (e) {
+                        html = '<pre>' + (details.readme_content || '').replace(/</g, '&lt;') + '</pre>';
+                    }
+                }
+                container.innerHTML = `<div class="info-card"><div class="markdown-body">${html}</div></div>`;
+            }
         }
 
         async function showCommitDetail(commitHash) {
@@ -2033,17 +2274,65 @@ _HTML_PAGE = """<!DOCTYPE html>
 
         function _sshKey(h, p, u) { return `${h}:${p}:${u}`; }
 
-        async function connectSSH(host, port, username, password) {
-            const h = host || document.getElementById('sshHost').value;
-            const p = port || parseInt(document.getElementById('sshPort').value);
-            const u = username || document.getElementById('sshUsername').value;
-            const pw = password || document.getElementById('sshPassword').value;
+        function toggleSSHProxyFields() {
+            const t = document.getElementById('sshProxyType').value;
+            document.getElementById('sshProxyFields').style.display = (t === 'http' || t === 'socks5') ? 'block' : 'none';
+            document.getElementById('sshJumpFields').style.display = (t === 'jump') ? 'block' : 'none';
+        }
+
+        function _readSSHProxyFromForm() {
+            const t = document.getElementById('sshProxyType')?.value || '';
+            const cfg = {};
+            if (t === 'http' || t === 'socks5') {
+                cfg.proxy_type = t;
+                cfg.proxy_host = document.getElementById('sshProxyHost').value || null;
+                cfg.proxy_port = parseInt(document.getElementById('sshProxyPort').value) || null;
+                cfg.proxy_username = document.getElementById('sshProxyUsername').value || null;
+                cfg.proxy_password = document.getElementById('sshProxyPassword').value || null;
+            } else if (t === 'jump') {
+                cfg.jump_host = document.getElementById('sshJumpHost').value || null;
+                cfg.jump_port = parseInt(document.getElementById('sshJumpPort').value) || 22;
+                cfg.jump_username = document.getElementById('sshJumpUsername').value || null;
+                cfg.jump_password = document.getElementById('sshJumpPassword').value || null;
+                cfg.jump_private_key_path = document.getElementById('sshJumpKeyPath').value || null;
+            }
+            return cfg;
+        }
+
+        async function connectSSH(server) {
+            // server 为已保存配置对象时直接使用其字段（含代理/跳板机）；否则读取表单
+            let body;
+            if (server && typeof server === 'object') {
+                body = {
+                    host: server.host, port: server.port, username: server.username,
+                    password: server.password || null,
+                    private_key_path: server.private_key_path || null,
+                    private_key_passphrase: server.private_key_passphrase || null,
+                    proxy_type: server.proxy_type || null,
+                    proxy_host: server.proxy_host || null,
+                    proxy_port: server.proxy_port || null,
+                    proxy_username: server.proxy_username || null,
+                    proxy_password: server.proxy_password || null,
+                    jump_host: server.jump_host || null,
+                    jump_port: server.jump_port || 22,
+                    jump_username: server.jump_username || null,
+                    jump_password: server.jump_password || null,
+                    jump_private_key_path: server.jump_private_key_path || null,
+                };
+            } else {
+                body = {
+                    host: document.getElementById('sshHost').value,
+                    port: parseInt(document.getElementById('sshPort').value),
+                    username: document.getElementById('sshUsername').value,
+                    password: document.getElementById('sshPassword').value,
+                    private_key_path: document.getElementById('sshKeyPath')?.value || null,
+                    ..._readSSHProxyFromForm(),
+                };
+            }
+            const h = body.host, p = body.port, u = body.username;
             showTerminal('connecting');
             try {
-                const s = await api('POST', '/api/ssh/connect', {
-                    host: h, port: p, username: u, password: pw,
-                    private_key_path: document.getElementById('sshKeyPath')?.value || null,
-                });
+                const s = await api('POST', '/api/ssh/connect', body);
                 const key = _sshKey(h, p, u);
                 state.sshConnected[key] = { session_id: s.session_id, system_info: s.system_info || {} };
                 // 切换终端日志到正式 session
@@ -2075,6 +2364,7 @@ _HTML_PAGE = """<!DOCTYPE html>
                     username: document.getElementById('sshUsername').value,
                     password: document.getElementById('sshPassword').value,
                     private_key_path: document.getElementById('sshKeyPath')?.value || null,
+                    ..._readSSHProxyFromForm(),
                 });
                 showToast('服务器配置已保存', 'success');
                 loadSSHServers();
@@ -2152,7 +2442,27 @@ _HTML_PAGE = """<!DOCTYPE html>
         function connectSavedSSH(index) {
             const s = state.sshServers[index];
             if (!s) return;
-            connectSSH(s.host, s.port, s.username, s.password);
+            connectSSH(s);
+        }
+
+        async function showSettingsModal() {
+            document.getElementById('settingsModal').style.display = 'flex';
+            try {
+                const cfg = await api('GET', '/api/config');
+                document.getElementById('indexModeSelect').value = cfg.index_mode || 'standard';
+            } catch (e) {}
+        }
+
+        function hideSettingsModal() { document.getElementById('settingsModal').style.display = 'none'; }
+
+        async function saveSettings() {
+            try {
+                const mode = document.getElementById('indexModeSelect').value;
+                await api('POST', '/api/config', { index_mode: mode });
+                showToast('设置已保存', 'success');
+                hideSettingsModal();
+                loadRepos();
+            } catch (e) { showToast(e.message, 'error'); }
         }
 
         function toggleServerExpand(index) {

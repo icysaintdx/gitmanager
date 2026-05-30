@@ -55,6 +55,7 @@ class RepoInfo:
     is_bare: bool = False           # 是否为裸仓库
     remote_url: Optional[str] = None  # 远程仓库 URL
     repo_type: str = "project"      # 仓库类型: "project" | "home" | "bare"
+    is_empty: bool = False          # 是否为空仓库 (0 提交且 0 分支, git init 后未提交)
 
     @staticmethod
     def generate_hash(path: str) -> str:
@@ -79,6 +80,7 @@ class RepoInfo:
             "is_bare": self.is_bare,
             "remote_url": self.remote_url,
             "repo_type": self.repo_type,
+            "is_empty": self.is_empty,
         }
 
 
@@ -181,6 +183,18 @@ class SSHConfig:
     password: Optional[str] = None
     private_key_path: Optional[str] = None
     private_key_passphrase: Optional[str] = None
+    # 代理配置 (HTTP / SOCKS5)
+    proxy_type: Optional[str] = None        # None | "http" | "socks5"
+    proxy_host: Optional[str] = None
+    proxy_port: Optional[int] = None
+    proxy_username: Optional[str] = None
+    proxy_password: Optional[str] = None
+    # 跳板机配置 (ProxyJump)
+    jump_host: Optional[str] = None
+    jump_port: int = 22
+    jump_username: Optional[str] = None
+    jump_password: Optional[str] = None
+    jump_private_key_path: Optional[str] = None
 
     def to_dict(self) -> dict:
         return {
@@ -188,6 +202,14 @@ class SSHConfig:
             "port": self.port,
             "username": self.username,
             # 不返回密码和密钥
+            "proxy_type": self.proxy_type,
+            "proxy_host": self.proxy_host,
+            "proxy_port": self.proxy_port,
+            "proxy_username": self.proxy_username,
+            "jump_host": self.jump_host,
+            "jump_port": self.jump_port,
+            "jump_username": self.jump_username,
+            # 不返回代理/跳板机密码与密钥
         }
 
 
